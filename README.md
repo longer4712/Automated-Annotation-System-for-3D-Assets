@@ -2,6 +2,8 @@
 
 把三维资产的渲染图（800×800）交给视觉模型，自动完成目标区域提取、对象命名、对象标签树匹配、属性标签选择、物理属性预测、向量去重，最终导出可直接导入物料库的 Excel 表。项目面向具身智能仿真资产库的标注场景，核心目的是降低人工看图、查标签树、填物料表的工作量。
 
+主流水线之前还有一条 Blender 预处理支路：先把 OBJ 批量转成 GLB，再用 EEVEE 渲染 800×800、透明背景的缩略图/预览图。当前样本 18 个 GLB 生成 18 张 PNG（800×800 RGBA）。
+
 最近一批 596 条资产已跑通全链路；历史三批累计处理 2,605 条图片记录。当前批次 590 条通过语义解析，标签库覆盖为绿色 471 条、橙色 112 条、红色 7 条；去重阶段产出自动复用 150 条、别名候选 277 条、需人工审核 163 条。
 
 > 课程实践报告与代码仓库一并提交。报告中的量化结果均来自本仓库对应的 `logs/` 与 `outputs/` 产物，复算方法见文末。
@@ -30,7 +32,9 @@
 
 ```mermaid
 flowchart TD
-    A[输入图片 + 3D 模型] --> B[00 批次清单]
+    T0[预处理：OBJ→GLB / GLB→缩略图] --> A[输入图片 + 3D 模型]
+    T0 --> T1[缩略图 / 预览图]
+    A --> B[00 批次清单]
     B --> C[01 目标区域 / SAM2]
     B --> D[01b 三维几何]
     C --> E[02a VLM 语义理解]
@@ -55,6 +59,7 @@ flowchart TD
 
 | 阶段 | 脚本 | 作用 | 主要产物 |
 |---|---|---|---|
+| P | `scripts/preprocess/` | OBJ→GLB；GLB→800×800 透明 PNG 缩略图 | `glb_asset_dirs/`、`glb_thumbnails/` |
 | 00 | `00_prepare_batch_manifest_v1.py` | 扫描图片、生成批次清单和输出目录 | `batch_manifest_v1.jsonl` |
 | 01 | `01_make_target_regions_grounded_sam2_all_v1.py` | 单物体整图模式 + SAM2 前景 mask | `target_region/` |
 | 01b | `01b_compute_geometry_v1.py` | 用 Trimesh 计算包围盒尺寸和体积 | `geometry/geometry_v1.json` |
@@ -75,6 +80,11 @@ flowchart TD
 | 10 | `10_export_submit_excel_v1.py` | 生成物料标签信息表 | `物料标签信息表_自动生成.xlsx` |
 | 10 | `10_export_submit_excel_glb_jpg_v1.py` | GLB/JPG 命名变体 | `物料标签信息表_GLB_JPG_自动生成.xlsx` |
 | 14/15 | `14_upload_new_tags_to_milvus_v1.py`、`15_sync_object_tags_to_milvus_v2.py` | 新标签写入/同步 Milvus | Milvus 记录 |
+
+`scripts/preprocess/` 下是 Blender 预处理脚本：
+
+- `run_obj_to_glb_omniobject3d.sh` + `batch_obj_to_glb_omniobject3d.py`：按“一个资产一个文件夹”把 OBJ/MTL/贴图批量转成 GLB，带 MTL/贴图存在性检查、GLB 文件头校验和 JSONL 日志；
+- `parallel_launcher.py` + `thumbnail_render.py`：用 5 个并行进程调用 Blender EEVEE，把 GLB 渲染成 800×800、RGBA、透明背景 PNG。
 
 `scripts/aux/` 下是批次运行辅助脚本：
 
@@ -121,10 +131,15 @@ flowchart TD
     ├── 15_sync_object_tags_to_milvus_v2.py
     ├── generate_source_manifest.py
     ├── usd2ply_batch.py
-    └── aux/
+    ├── aux/
+    └── preprocess/
+        ├── batch_obj_to_glb_omniobject3d.py
+        ├── run_obj_to_glb_omniobject3d.sh
+        ├── thumbnail_render.py
+        └── parallel_launcher.py
 ```
 
-核心流水线由 00–15 号模块组成：主流程 24 个 Python 文件、约 1.37 万行；`scripts/aux/` 另有 4 个批次辅助脚本。
+核心流水线由 00–15 号模块组成：主流程 24 个 Python 文件、约 1.37 万行；`scripts/aux/` 另有 4 个批次辅助脚本；`scripts/preprocess/` 有 3 个 Python 脚本和 1 个 shell 脚本。
 
 ## 4. 环境与依赖
 
@@ -202,7 +217,19 @@ nc -vz 127.0.0.1 19530
 python scripts/07_build_tag_tree_index_v1.py
 ```
 
-### 6.4 跑一批
+### 6.4 预处理：OBJ→GLB、GLB→缩略图（可选）
+
+```bash
+# 1. OBJ→GLB。输入：obj_asset_dirs/<asset>/Scan.obj + Scan.mtl + 贴图
+bash scripts/preprocess/run_obj_to_glb_omniobject3d.sh
+
+# 2. GLB→缩略图。输入：/home/frontop/图片/glb/*.glb
+python scripts/preprocess/parallel_launcher.py
+```
+
+输出为 800×800、RGBA、透明背景 PNG，默认在 `/home/frontop/图片/glb_thumbnails/`。需要 Blender 5.1.2；路径在 `parallel_launcher.py` 和 `run_obj_to_glb_omniobject3d.sh` 顶部修改。
+
+### 6.5 跑一批
 
 ```bash
 # 1. 清空/归档 input_images，把新一批 800×800 PNG 放进去
@@ -249,7 +276,7 @@ bash scripts/aux/run_batch3.sh
 bash scripts/aux/run_batch3.sh --from 05_dedup
 ```
 
-### 6.5 本地物料库（可选）
+### 6.6 本地物料库（可选）
 
 ```bash
 python scripts/aux/import_to_local_library.py \
@@ -346,6 +373,8 @@ final_score =
 | 平均属性数 | 4.20 / 条 |
 | 物理属性非空 | 595 / 596 |
 
+预处理支路当前样本：18 个 GLB 对应 18 张 800×800 RGBA PNG，5 进程并行；同目录保留 18 张原始 JPG。
+
 历史批次（项目方后台诊断口径的标签精确命中率）：批次 1 为 70.9%（509 条），批次 2 为 43.0%（500 条），批次 3 为 44.1%（1,000 条）。批次 2/3 刻意选了标签库覆盖较弱的工业、仓储、建筑类资产，命中率差异主要来自标签库覆盖面，不等同于模型本身退化。
 
 ## 10. 已知限制与排查点
@@ -358,6 +387,8 @@ final_score =
 6. **10 号脚本有两个版本**：`10_export_submit_excel_v1.py` 是 USD/PNG 版，`10_export_submit_excel_glb_jpg_v1.py` 是 GLB/JPG 版，不要混用。
 7. **物理属性是预测值**：质量、密度、摩擦系数等由 VLM 估计并做范围校验，不是实测值；质量与包围盒体积×密度并不严格自洽，使用时应视为先验初值。
 8. **不自动写入正式库**：新对象标签只生成提案和提交表，必须人工确认后才能同步 Milvus/正式标签库。
+9. **缩略图格式与提交模板不一致**：预处理输出透明 PNG；`10_export_submit_excel_glb_jpg_v1.py` 的 GLB/JPG 模板要 `.jpg`。需要转格式或改导出脚本的后缀逻辑；透明 PNG 在深色/浅色 UI 上还要先合成底色。
+10. **Blender 路径与渲染依赖**：`parallel_launcher.py` 和 `run_obj_to_glb_omniobject3d.sh` 里有 Blender 绝对路径；无头服务器需要可用的 OpenGL/EEVEE 环境。
 
 ## 11. 复算方法
 
