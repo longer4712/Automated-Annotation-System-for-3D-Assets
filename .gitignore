@@ -1,0 +1,29 @@
+# Data and heavy artifacts
+input_images/
+input_images_*/
+input_models/
+input_models_*/
+outputs/
+backup_*/
+old_runs/
+simready-assets/
+material_library/models/
+material_library/thumbnails/
+logs/
+tag_index/*.npy
+*.npy
+
+# Local env and caches
+.pylibs/
+__pycache__/
+*.pyc
+*.bak
+*.bak_*
+.venv/
+lo-profile/
+.cache/
+.config/
+
+# Secrets
+*.env
+!config/paths.env.example

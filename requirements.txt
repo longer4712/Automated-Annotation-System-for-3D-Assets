@@ -1,0 +1,21 @@
+# 核心依赖清单。完整锁定版本见 environment.yml。
+# 推理与模型
+torch==2.8.0
+torchvision==0.23.0
+transformers==5.9.0
+accelerate==1.13.0
+qwen-vl-utils==0.0.14
+qwen3-vl-embedding==0.1.0
+
+# 向量检索
+pymilvus==3.0.0
+
+# 图像、几何与表格
+numpy==2.4.6
+pillow==12.2.0
+opencv-python-headless==4.13.0.92
+trimesh==4.12.2
+openpyxl==3.1.5
+
+# 目标检测 / 分割（01 阶段，可选）
+# GroundingDINO 与 SAM2 建议按官方仓库单独安装

@@ -1,0 +1,573 @@
+================================================================================
+  3D 资产自动语义标注流水线 — 完整模块总结
+  日期: 2026-07-01
+================================================================================
+
+【流水线概览】
+
+本流水线共 20 个 Python 模块 (00-13, 含新增 01b), 按顺序处理 3D 资产的渲染图片,
+实现从目标检测 → VLM 语义理解 → 属性筛选与评分 → 对象标签匹配 → 物理属性预测 →
+去重 → 元数据绑定 → Excel 提交的全链路自动化。
+
+核心技术栈:
+  - 目标检测/分割: GroundingDINO + SAM2
+  - 大模型视觉理解: Qwen3-VL-8B-Instruct
+  - 文本/标签向量化: Qwen3-VL-Embedding-8B
+  - 3D 几何计算: Trimesh
+  - 向量检索: Milvus
+  - Excel 输出: openpyxl (含富文本、条件格式、色阶)
+
+
+================================================================================
+  模块详细说明
+================================================================================
+
+--------------------------------------------------------------------------------
+  00_prepare_batch_manifest_v1.py
+--------------------------------------------------------------------------------
+功能: 扫描输入图片目录, 为每张图片生成唯一 ID 和输出目录结构, 生成批次清单。
+输入: input_images/ 目录下的图片文件 (.jpg/.png/.webp 等)
+输出: batch_manifest_v1.jsonl (每行一个图片的元信息)
+关键逻辑:
+  - safe_id(): SHA1 哈希 + 文件名 stem 生成唯一 image_id
+  - 为每个图片创建完整输出子目录: target_region/ vlm_outputs/ review_gate/
+    embedding/ dedup_decision/
+  - 使用 PIL 读取图片宽高, 写入 manifest
+
+
+--------------------------------------------------------------------------------
+  01_make_target_region_grounded_sam2_v1.py (原始版, 已被 all 版替代)
+--------------------------------------------------------------------------------
+功能: 使用 GroundingDINO + SAM2 对图片进行多目标检测与分割,
+      选出最高置信度区域作为目标对象。
+技术: GroundingDINO (目标检测) + SAM2 (实例分割)
+Prompt: "tray . white block . cylinder object . robot gripper ."
+输出: target_region/ 目录下的 mask_0.png, context_crop_0.png,
+      masked_crop_0.png, grounded_sam2_vis_0.jpg,
+      target_region_manifest.json
+
+
+--------------------------------------------------------------------------------
+  01_make_target_regions_grounded_sam2_all_v1.py (当前使用版)
+--------------------------------------------------------------------------------
+功能: 单物体模式 —— 假设每张图只含一个物体, 全图为 region_0,
+      可选启用 SAM2 生成前景 mask。
+与原始版区别:
+  - 移除了 GroundingDINO (不再做多目标检测)
+  - 整图作为单一 region 转发
+  - SAM2 prompt 模式: full_box_center_point (整图 box + 中心点)
+  - 支持 SAM2 失败时 fallback 到全白 mask
+环境变量:
+  - ENABLE_SAM2 (默认 1)
+  - SAM2_PROMPT_MODE (默认 full_box_center_point)
+  - FALLBACK_WHITE_MASK (默认 1)
+输出: 同原始版, 但 region_source = "single_object_full_image_sam2"
+
+
+--------------------------------------------------------------------------------
+  01b_compute_geometry_v1.py [新增模块]
+--------------------------------------------------------------------------------
+功能: 使用 Trimesh 加载 3D 模型文件, 计算包围盒尺寸和体积。
+依赖: pip install trimesh
+运行时机: 01 之后, 02a 之前
+输入:
+  - batch_manifest_v1.jsonl
+  - --source-manifest-jsonl (与模块 09 共用, 含 model_path/glb_path 等)
+关键逻辑:
+  - 按优先级遍历 MODEL_FILE_KEYS 查找模型文件:
+    glb_path > model_path > model_file_path > model_file > urdf_path >
+    usd_path > usda_path > usdc_path > asset_path > obj_path > ply_path > fbx_path
+  - trimesh.load() 加载, 处理 Scene 类型 (合并子 mesh)
+  - 计算包围盒 extent: length_x, length_y, length_z
+  - 体积 = length_x * length_y * length_z
+  - 自动单位检测: 任意维度 > 10.0 (原始值) → ×0.01 (cm→m)
+    可通过 GEOMETRY_MANUAL_SCALE 环境变量手动指定缩放因子
+  - 保留原始值到 _raw 字段, 记录 scale_factor 和 scale_reason
+输出: {output_dir}/geometry/geometry_v1.json
+  {
+    "image_id": "...",
+    "status": "ok" | "model_file_not_found" | "failed",
+    "model_path": "/path/to/model.glb",
+    "geometry": {
+      "length_x": 0.72, "length_y": 0.94, "length_z": 0.63,
+      "volume": 0.43,
+      "length_x_raw": 72.4, ...,
+      "scale_factor": 0.01, "scale_reason": "auto_detected_cm_to_m",
+      "unit": "meters",
+      "bounds_min": [...], "bounds_max": [...],
+      "num_vertices": ..., "num_faces": ...
+    }
+  }
+
+
+--------------------------------------------------------------------------------
+  02a_run_vlm_semantic_regions_batch_v1.py [已修改]
+--------------------------------------------------------------------------------
+功能: 使用 Qwen3-VL-8B 对目标区域进行视觉语义理解。
+      输入 context crop + masked crop 两张图, 输出对象名称候选 + 属性标签选择。
+      同时从 01b 加载 3D 几何数据传给 VLM, 并初始化物理属性占位。
+修改前行为:
+  - VLM 仅接收 2D 几何元数据 (bbox_xyxy, mask_area 等)
+  - 输出 parsed JSON 含 object_name_candidates, attribute_tag_id_set 等
+修改后新增:
+  a) 加载 {output_dir}/geometry/geometry_v1.json, 提取 3D 尺寸
+  b) build_prompt() 新增 "3D Model Geometry" 段落 (length_x/y/z, volume)
+  c) JSON 输出 schema 新增 physical_properties 块 (7 个 null 字段)
+  d) normalize_physical_properties() 函数 — 强制所有物理字段在 02a 阶段为 null
+  e) run_one_region() 新增 geometry= 参数
+VLM 输出结构 (parsed):
+  {
+    "subject_type": "object/part/unknown",
+    "object_name_candidates": [ 4 个候选: name_cn, name_en, specificity_rank, evidence ],
+    "visual_description": "≤50字中文",
+    "attribute_tag_id_set": ["最多6个已有属性tag_id"],
+    "database_attribute_tags": [],
+    "confidence": 0.85,
+    "quality_flags": [],
+    "physical_properties": {
+      "mass_kg": null, "density_kg_m3": null,
+      "static_friction": null, "dynamic_friction": null,
+      "restitution": null, "collider_type": null,
+      "rigidbody_enabled": null
+    }
+  }
+环境变量: QWEN3_VL_MODEL_DIR, ATTRIBUTE_MILVUS_*, MAX_VLM_REGIONS, MAX_NEW_TOKENS 等
+
+
+--------------------------------------------------------------------------------
+  02b_score_selected_attributes_batch_v1.py [已修改—核心变更]
+--------------------------------------------------------------------------------
+功能: 使用 Qwen3-VL-8B 对 02a 选定的属性标签进行独立视觉置信度打分 (0-1),
+      同时预测 7 个物理属性值。
+修改前行为:
+  - 仅对 02a 的 attribute_tag_id_set 打分
+  - 输出 attribute_confidences 数组
+修改后新增:
+  a) 加载 01b 几何数据, 传入 VLM prompt
+  b) build_prompt() 新增 "Physical property prediction task" 段落,
+     包含结构化范围表:
+     ┌──────────────────┬────────┬──────────────────────┬──────────────────────────────┐
+     │ Property         │ Type   │ Range / Options      │ Reference Values             │
+     ├──────────────────┼────────┼──────────────────────┼──────────────────────────────┤
+     │ mass_kg          │ number │ > 0 (0.01–10000)     │ = volume(m³) × density       │
+     │ density_kg_m3    │ number │ 10–20000             │ Wood 600-900, Steel ~7800...  │
+     │ static_friction  │ number │ 0.01–1.0             │ Rubber 0.8, Wood 0.4...       │
+     │ dynamic_friction │ number │ 0.01–1.0             │ 70-90% of static              │
+     │ restitution      │ number │ 0.0–1.0              │ Rubber ball 0.8, Ceramic 0.05 │
+     │ collider_type    │ string │ box/sphere/cylinder/  │ + shape-based selection guide │
+     │                  │        │   capsule/mesh/none   │                              │
+     │ rigidbody_enabled│ boolean│ true/false           │ movable=true, static=false    │
+     └──────────────────┴────────┴──────────────────────┴──────────────────────────────┘
+     含基于几何形状的 collider_type 选择指南:
+       - 三轴等长 → sphere
+       - 一轴特短 → cylinder
+       - 三轴各异 → box
+       - 复杂曲面 → mesh/capsule
+  c) JSON schema 使用 "REPLACE_WITH_YOUR_ESTIMATE" 占位符 (防止 VLM 照抄模板值)
+  d) PHYSICAL_DEFAULTS 常量 — 仅在 VLM 未被调用时兜底 (无属性+无几何)
+  e) validate_physical_properties() — 严格校验, 非法值 → null
+       - mass_kg: 必须 > 0
+       - density_kg_m3: 必须 >= 1
+       - 摩擦系数: 必须在 [0, 1]
+       - restitution: 必须在 [0, 1]
+       - collider_type: 必须在合法集合中
+       - rigidbody_enabled: 必须可解析为 bool
+  f) 处理边界情况: 无 DB 属性但有几何数据 → 仍调用 VLM 预测物理属性
+输出: {output_dir}/attribute_confidence/{region_id}_attribute_confidence_02b_v1.json
+  {
+    "attribute_confidences": [{tag_id, name_cn, name_en, confidence}, ...],
+    "physical_properties": {
+      "mass_kg": 2.5, "density_kg_m3": 950,
+      "static_friction": 0.4, "dynamic_friction": 0.3,
+      "restitution": 0.1, "collider_type": "box",
+      "rigidbody_enabled": true
+    },
+    "geometry_available": true,
+    "policy": {..., "physical_properties_predicted": true}
+  }
+环境变量: STAGE02B_MAX_NEW_TOKENS (推荐 512)
+
+
+--------------------------------------------------------------------------------
+  02c_score_object_candidates_batch_v1.py (未修改)
+--------------------------------------------------------------------------------
+功能: 将 02a 的自然语言对象名通过 Qwen3-VL-Embedding 向量检索 + Qwen3-VL VLM
+      对 (候选名, 正式 OBJECT 标签) 进行四维评分。
+流程:
+  1. Qwen3-VL-Embedding 对 02a 四个候选名编码
+  2. 向量检索召回 top-k 个 OBJECT 叶子节点
+  3. 合并去重, 保留最多 OBJECT_MAX_OFFICIAL_TAG_CANDIDATES 个唯一标签
+  4. Qwen3-VL VLM 对每个配对评分: visual_support, name_tag_consistency,
+     specificity_support, filename_support
+  5. 加权计算 stage02c_confidence
+输出: {output_dir}/object_candidate_confidence/{region_id}_object_candidate_confidence_02c_v1.json
+
+
+--------------------------------------------------------------------------------
+  02d_propose_missing_object_taxonomy_v1.py [已修改]
+--------------------------------------------------------------------------------
+功能: 对标签库覆盖率不足 (橙/红色) 的对象, 用 LLM 向上递归搜索或生成新父节点,
+      提出完整层级路径建议。同时为所有 region 校正英文名。
+修改前行为:
+  - 仅对 orange/red 覆盖率的 region 做父节点搜索
+  - 不处理英文名
+修改后新增:
+  a) NAME_CORRECTION_SYSTEM 提示词 + correct_english_name() 函数
+  b) 在 propose_one_region() 开头, 对 ALL region (含绿色覆盖) 调用 VLM 校正英文名
+  c) corrected_name_en 写入所有 return dict 中
+校正规则 (prompt):
+  - 准确翻译中文名到英文分类名
+  - 移除品牌名 (如 "Yuxi" → 删除)
+  - 移除材质/颜色/尺寸形容词 (如 "Plastic box with lid" → "Storage box")
+  - 2-5 词, 名词优先
+  - 使用标准分类学术语
+核心算法 (父节点搜索):
+  1. 检查标签库覆盖率 (绿/橙/红)
+  2. 全库去重检查 (避免已有标签重复创建)
+  3. L4 叶子层检索 (是否已有匹配标签)
+  4. 递归向上搜索父类:
+     - 2D 召回: embedding + 名称相似度粗排 top-8
+     - 3D 校验: VLM 批量评估父子关系
+     - 三元加权: embedding + name + VLM 置信度
+     - 若无合适候选 → VLM 生成新父节点 (带去重重试)
+  5. 重建完整层级路径
+输出: {output_dir}/missing_taxonomy_proposal/{region_id}_missing_taxonomy_proposal_02d_v1.json
+
+
+--------------------------------------------------------------------------------
+  03_review_gate_regions_batch_v1.py [已修改]
+--------------------------------------------------------------------------------
+功能: 审核关卡 — 合并 02a/02b 结果, 应用属性置信度阈值过滤,
+      物理属性绕过门控直接透传。
+修改前行为:
+  - 合并 02a 属性选择 + 02b 置信度评分
+  - 应用 ATTRIBUTE_CONFIDENCE_THRESHOLD 门控
+  - 属性叶子补全 (ENABLE_ATTRIBUTE_LEAF_COMPLETION)
+  - 规则审核: 标签有效性、置信度、bbox 大小、质量标志
+修改后新增:
+  a) merge_stage02b_physical_properties() — 从 02B 输出提取物理属性
+  b) 物理属性绕过置信度门控 (不做阈值筛选)
+  c) physical_properties 和 physical_properties_source 添加到审核输出
+审核规则:
+  - 审核状态: approved / needs_review / reject_or_retry
+  - 低标签、低置信度、小 bbox/mask → 标记需审核
+  - 属性门控: confidence >= threshold 且存在于 OBJECT_ATTRIBUTE DB 中
+输出: {output_dir}/review_gate/{region_id}_review_gate_v1.json
+      含 physical_properties, physical_properties_source,
+      database_attribute_tags (门控后), rejected_attribute_tags 等
+
+
+--------------------------------------------------------------------------------
+  04_embedding_text_regions_batch_v1.py (未修改)
+--------------------------------------------------------------------------------
+功能: 使用 Qwen3-VL-Embedding-8B 对通过审核的区域语义描述文本编码为向量。
+输入: 03 审核输出中的 embedding_aux_text
+输出: {output_dir}/embedding/{region_id}_text_only_vector_v1.npy + _meta.json
+
+
+--------------------------------------------------------------------------------
+  05_dedup_decision_regions_batch_v1.py (未修改)
+--------------------------------------------------------------------------------
+功能: 调用外部去重脚本, 在 Milvus 向量库中检索相似资产, 做出复用/新建/需审核决策。
+输出: {output_dir}/dedup_decision/{region_id}_dedup_decision_v1.json
+决策: auto_reuse_existing / alias_mapping_candidate /
+       needs_review_existing_candidate / candidate_new_asset
+
+
+--------------------------------------------------------------------------------
+  06_final_region_asset_summary_v1.py [已修改]
+--------------------------------------------------------------------------------
+功能: 汇总 01-05 所有阶段输出, 生成每个区域/图片的最终资产摘要 JSON。
+修改: summarize_vlm_parsed() 返回 dict 新增 "physical_properties" 字段,
+       确保下游模块 (08/09/10) 能继承物理属性数据。
+输出: {output_dir}/final_region_asset_summary_v1.json
+      含 asset_groups (按标签分组), flat_regions (所有区域扁平列表),
+      每个区域含 vlm_parsed (含 physical_properties)
+
+
+--------------------------------------------------------------------------------
+  07_build_tag_tree_index_v1.py (未修改)
+--------------------------------------------------------------------------------
+功能: 解析企业标签分类 JSON (tag_category.json), 构建 OBJECT 标签树索引,
+      对每个节点用 Qwen3-VL-Embedding 生成语义向量。
+关键逻辑:
+  - parse_flat_mongo_nodes() — 解析 flat Mongo 格式的标签数据
+  - normalize_category_to_domain() — 将 category 字段映射到 domain (object/attribute/scene/action)
+  - filter_object_only_nodes() — 默认只保留 OBJECT 节点
+  - description_for_embedding() — 为每个节点生成嵌入描述文本
+输出: tag_index/tag_tree_nodes_v1.jsonl + tag_tree_embeddings_v1.npy + summary
+
+
+--------------------------------------------------------------------------------
+  08_hierarchical_taxonomy_attribute_mapping_v1.py (未修改)
+--------------------------------------------------------------------------------
+功能: 融合 02c 多维评分, 加权计算最终得分, 为每个对象分配一个合法 OBJECT 叶子标签,
+      重建真实数据库父子路径, 同时评估标签库覆盖率 (绿/橙/红)。
+决策规则: 加权公式 + 矛盾惩罚 → 最终得分 → 自动匹配或分配给复审
+  final_score = visual_weight*visual + consistency_weight*consistency
+              + embedding_weight*embedding + name_weight*name
+              + filename_weight*filename + candidate_priority_weight*priority
+              + specificity_weight*specificity*depth_factor
+              - contradiction_penalty
+输出: {output_dir}/taxonomy_attribute_mapping/{region_id}_taxonomy_attribute_mapping_v1.json
+      含 object_taxonomy_decision, taxonomy_coverage, matched_existing_path 等
+
+
+--------------------------------------------------------------------------------
+  09_bind_asset_metadata_for_backend_v1.py [已修改]
+--------------------------------------------------------------------------------
+功能: 将所有阶段结果整合为后端统一 JSONL 元数据格式, 合并属性、对象分类、去重决策、
+      物理属性、校正后英文名。
+修改前行为:
+  - 合并属性源, 推断模型字段, 构建 Excel 导出字段
+  - 输出 asset_metadata_for_backend_v1.jsonl
+修改后新增:
+  a) collect_physical_properties() — 从 03 审核 JSON 提取物理属性, 无则返回 null
+  b) 读取 02d 提案文件, 提取 corrected_name_en
+  c) 将 corrected_name_en 应用到 image_understanding.object_name_candidates[0].name_en
+  d) 将 corrected_name_en 添加到 image_understanding 和 excel_export_fields 中
+输出 JSONL 每条记录含:
+  - model_fields (asset_id, model_file_ref, model_format, thumbnail_path...)
+  - image_understanding (含 corrected_name_en, object_name_candidates, physical_properties)
+  - object_taxonomy (路径、tag_id、覆盖率)
+  - attributes (DB-backed 属性标签, database_attribute_tags)
+  - physical_properties (7 个物理属性字段)
+  - excel_export_fields (含 material_name, object_tag_id_set, attribute_tag_id_set...)
+  - taxonomy_review, embedding, milvus_dedup, source_files
+
+
+--------------------------------------------------------------------------------
+  10_export_submit_excel_v1.py [已修改]
+--------------------------------------------------------------------------------
+功能: 生成提交用 Excel 文件 + 综合效果诊断表 (4 个子 sheet)。
+修改前行为: 生成物料标签信息表 + 标签模版 + 诊断表 (42 列)
+修改后新增:
+  a) SUMMARY_HEADERS 新增 7 列: 质量(kg), 密度(kg/m³), 静摩擦系数, 动摩擦系数,
+     恢复系数, 碰撞体类型, 刚体启用 (共 49 列)
+  b) summary_row 新增对应 7 个物理属性值
+  c) 更新 column width map (43-49 列宽度)
+  d) 新增 _yes_no() 辅助函数
+  e) 应用 02d 的 corrected_name_en 到候选英文名显示
+输出:
+  - 物料标签信息表_自动生成.xlsx
+  - 标签模版_自动生成.xlsx
+  - 自动标注效果诊断表_自动生成.xlsx (4 sheets):
+     ├── 综合诊断: 每区域一行, 含 02a/02c/08 评分、属性、物理属性
+     ├── 对象候选明细: 每个候选标签一行, 含全部评分维度
+     ├── 属性明细: 每个属性一行, 含 02a/02b/03 各阶段结果
+     └── 运行诊断: 各阶段文件存在性、状态、错误信息
+
+
+--------------------------------------------------------------------------------
+  10_export_submit_excel_glb_jpg_v1.py [已修改]
+--------------------------------------------------------------------------------
+功能: 独立的 GLB+JPG 提交 Excel 导出器, 与 10 相同但强制模型文件名 .glb、
+      缩略图 .jpg (同名配对)。
+修改: 同 10 (7 物理属性列 + corrected_name_en 应用)
+差异函数:
+  - model_filename_to_glb() — 将模型文件名标准化为 .glb
+  - thumbnail_filename_to_jpg() — 将缩略图标准化为同名 .jpg
+
+
+--------------------------------------------------------------------------------
+  11_review_gate_missing_object_taxonomy_v1.py (未修改)
+--------------------------------------------------------------------------------
+功能: 对 02d 提出的缺失分类体系建议进行审核。用确定性规则检查 + VLM 验证父子边界合法性。
+审核规则:
+  - 确定性检查: 路径连续性、中英名非空、无禁止词、无属性名作对象、parent_ref 有效性
+  - VLM 检查: edge_reviews — 父子关系是否为合法 hypernym (非 sibling/part/scene/attribute)
+  - 审核结论: approved / approved_with_normalization / manual_review / rejected_invalid_hierarchy
+输出: {output_dir}/missing_taxonomy_review/{region_id}_missing_taxonomy_review_11_v1.json
+
+
+--------------------------------------------------------------------------------
+  12_export_missing_object_taxonomy_excel_v1.py (未修改)
+--------------------------------------------------------------------------------
+功能: 将 02d 提案 + 11 审核结果汇总为 Excel 诊断表 (后台效果诊断表)。
+输出: submit_excel/后台效果诊断表_自动生成.xlsx (20+ 列, 含富文本路径、审核信息)
+
+
+--------------------------------------------------------------------------------
+  13_generate_new_tag_proposal_excel.py (未修改)
+--------------------------------------------------------------------------------
+功能: 从诊断表读取人工审核后的结果, 提取新建节点, Snowflake 生成 ID, 去重,
+      生成最终新增标签建议 Excel。
+输出: submit_excel/对象标签新增建议_自动生成.xlsx (parentID, ID, 中文名, 英文名, 审核状态)
+
+
+================================================================================
+  物理属性 — 完整数据流
+================================================================================
+
+01b (Trimesh) → geometry_v1.json {length_x, length_y, length_z, volume}
+     ↓
+02a (VLM) → parsed.physical_properties = {7 fields: null}  ← 空值占位
+     ↓                                  + prompt 含 3D 尺寸
+02b (VLM) → physical_properties = {7 fields: predicted}    ← VLM 预测
+     ↓      非法值 → null (不兜底)
+03 (gate) → physical_properties 绕过置信度门控, 直接透传
+     ↓
+06        → summarize_vlm_parsed() 携带 physical_properties
+     ↓
+09        → metadata JSONL 含 physical_properties
+     ↓       + 读取 02d 的 corrected_name_en
+10        → Excel 综合诊断表 7 新增列
+     ↓       + 候选英文名应用 corrected_name_en
+
+
+================================================================================
+  英文名校正 — 完整数据流
+================================================================================
+
+02a       → object_name_candidates[0].name_en = "Yuxi cigarette" (可能存在品牌名)
+     ↓
+02d (VLM) → correct_english_name() → corrected_name_en = "Cigarette pack"
+     ↓       写入 02d 提案 JSON 的 corrected_name_en 字段
+09        → 读取 02d 提案, 提取 corrected_name_en
+     ↓       覆盖 vlm.object_name_candidates[0].name_en
+     ↓       加入 image_understanding.corrected_name_en
+     ↓       加入 excel_export_fields.corrected_name_en
+10        → 读取 corrected_name_en, 覆盖候选英文名显示
+     ↓       综合诊断表 "02A候选英文名" 列显示校正后值
+
+
+================================================================================
+  环境变量参考
+================================================================================
+
+【01 目标区域】
+  ENABLE_SAM2=1              SAM2 启用
+  SAM2_PROMPT_MODE           full_box_center_point | full_box
+  FALLBACK_WHITE_MASK=1      SAM2 失败时用全白 mask
+
+【01b 几何计算】
+  GEOMETRY_AUTO_SCALE_THRESHOLD=10.0  自动缩放阈值 (任意维度 > N → ×0.01)
+  GEOMETRY_MANUAL_SCALE               手动缩放因子 (设为 0.01 强制 cm→m)
+
+【02a VLM 语义理解】
+  MAX_VLM_REGIONS=1          每个图像最大区域数
+  MAX_NEW_TOKENS=768         VLM 输出 token 上限
+  MAX_OBJECT_NAME_CANDIDATES=4  对象名称候选数
+  MAX_ATTRIBUTE_SELECTIONS=6    属性标签最大选择数
+  ATTRIBUTE_ALLOWED_LEVELS=3,4  允许的属性 level
+  ATTRIBUTE_MILVUS_HOST/PORT/COLLECTION  Milvus 属性集合配置
+
+【02b 属性评分 + 物理属性】
+  STAGE02B_MAX_NEW_TOKENS=512  VLM 输出 token 上限
+
+【02c 对象候选评分】
+  OBJECT_REQUIRE_LEAF=1      仅 OBJECT 叶子节点参与召回
+  OBJECT_RECALL_TOPK_PER_NAME=5  每个候选名召回 top-k
+  OBJECT_MAX_OFFICIAL_TAG_CANDIDATES=4  最多正式标签候选数
+  STAGE02C_MAX_NEW_TOKENS=768
+
+【03 审核关卡】
+  ENABLE_ATTRIBUTE_LEAF_COMPLETION=0  属性叶子补全
+  ATTRIBUTE_CONFIDENCE_THRESHOLD=0.80  属性置信度阈值
+  REJECT_MISSING_ATTRIBUTE_CONFIDENCE=1  拒绝对缺失置信度的属性
+  REQUIRE_STAGE02B_CONFIDENCE_FILE=1  要求 02b 文件存在
+  KEEP_ATTRIBUTE_PARENT_IDS=0  不保留父级属性 ID
+
+【08 对象标签映射】
+  OBJECT_MATCH_THRESHOLD=0.78   自动匹配阈值
+  FORCE_ASSIGN_OBJECT_TAG=1     强制分配 OBJECT 标签
+  ALLOW_08_EMERGENCY_LEXICAL_FALLBACK=0  紧急词汇回退
+
+【02d 缺失分类体系】
+  STAGE02D_MAX_NEW_TOKENS=512
+  STAGE02D_MAX_PARENT_CANDIDATES=5
+  STAGE02D_DIRECT_PARENT_THRESHOLD=0.70
+
+
+================================================================================
+  完整运行顺序
+================================================================================
+
+conda activate qwen3vl_embed8b
+
+# 07: 构建标签树索引
+python scripts/07_build_tag_tree_index_v1.py
+
+# 00: 准备批次清单
+python scripts/00_prepare_batch_manifest_v1.py
+
+# 01: SAM2 目标区域提取
+conda run -n grounded_sam2 python scripts/01_make_target_regions_grounded_sam2_all_v1.py
+
+# 01b: Trimesh 几何计算 [新增]
+conda activate qwen3vl_embed8b
+python scripts/01b_compute_geometry_v1.py \
+  --source-manifest-jsonl /path/to/source_manifest.jsonl
+
+# 02a: VLM 语义理解 (MAX_NEW_TOKENS=768)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+ATTRIBUTE_MILVUS_HOST=127.0.0.1 \
+ATTRIBUTE_MILVUS_PORT=19530 \
+ATTRIBUTE_MILVUS_COLLECTION=tag_category_attribute_selectable_v1 \
+ATTRIBUTE_MILVUS_PYTHON=/home/frontop/miniconda3/envs/milvus_env/bin/python \
+EXPECTED_SELECTABLE_ATTRIBUTE_COUNT=274 \
+ALLOW_ATTRIBUTE_CACHE_FALLBACK=0 \
+MAX_VLM_REGIONS=1 \
+MAX_NEW_TOKENS=768 \
+MAX_OBJECT_NAME_CANDIDATES=4 \
+MAX_ATTRIBUTE_PROMPT_CHARS=15000 \
+MAX_ATTRIBUTE_SELECTIONS=6 \
+ATTRIBUTE_ALLOWED_LEVELS=3,4 \
+python scripts/02a_run_vlm_semantic_regions_batch_v1.py
+
+# 02b: 属性置信度 + 物理属性预测 (STAGE02B_MAX_NEW_TOKENS=512)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+MAX_VLM_REGIONS=1 \
+STAGE02B_MAX_NEW_TOKENS=512 \
+python scripts/02b_score_selected_attributes_batch_v1.py
+
+conda activate qwen3vl_embed8b
+
+# 02c: 对象候选评分
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+MAX_VLM_REGIONS=1 \
+OBJECT_REQUIRE_LEAF=1 \
+OBJECT_RECALL_TOPK_PER_NAME=5 \
+OBJECT_MAX_OFFICIAL_TAG_CANDIDATES=4 \
+STAGE02C_MAX_NEW_TOKENS=768 \
+python scripts/02c_score_object_candidates_batch_v1.py
+
+# 03: 审核关卡
+ENABLE_ATTRIBUTE_LEAF_COMPLETION=0 \
+ATTRIBUTE_CONFIDENCE_THRESHOLD=0.80 \
+REJECT_MISSING_ATTRIBUTE_CONFIDENCE=1 \
+REQUIRE_STAGE02B_CONFIDENCE_FILE=1 \
+KEEP_ATTRIBUTE_PARENT_IDS=0 \
+ATTRIBUTE_FINAL_ALLOWED_LEVELS=3,4 \
+python scripts/03_review_gate_regions_batch_v1.py
+
+# 04-06: 向量化 / 去重 / 汇总
+python scripts/04_embedding_text_regions_batch_v1.py
+python scripts/05_dedup_decision_regions_batch_v1.py
+python scripts/06_final_region_asset_summary_v1.py
+
+# 08: 层次分类映射
+OBJECT_FINAL_ALLOWED_DEPTHS=4 \
+OBJECT_MIN_COMPLETE_DEPTH=4 \
+FORCE_ASSIGN_OBJECT_TAG=1 \
+REQUIRE_STAGE02C_FILE=1 \
+ALLOW_08_EMERGENCY_LEXICAL_FALLBACK=0 \
+python scripts/08_hierarchical_taxonomy_attribute_mapping_v1.py
+
+# 02d: 缺失分类体系 + 英文名校正
+python scripts/02d_propose_missing_object_taxonomy_v1.py
+
+# 11-13: 审核/导出缺失分类体系 Excel
+python scripts/11_review_gate_missing_object_taxonomy_v1.py
+python scripts/12_export_missing_object_taxonomy_excel_v1.py
+python scripts/13_generate_new_tag_proposal_excel.py
+
+# 09: 绑定后端元数据
+python scripts/09_bind_asset_metadata_for_backend_v1.py \
+  --source-manifest-jsonl /path/to/source_manifest.jsonl
+
+# 10: 导出提交 Excel (含物理属性)
+python scripts/10_export_submit_excel_v1.py
+
+
+==========================================================================
