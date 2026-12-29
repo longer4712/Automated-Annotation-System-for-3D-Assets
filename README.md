@@ -20,7 +20,7 @@
 - 物料名称（中文、英文）；
 - 对象标签的一条完整父子路径，以及最终叶子标签 ID；
 - 0–6 个来自企业标签库的属性标签；
-- 质量、密度、静/动摩擦系数、恢复系数、碰撞体类型、刚体开关等物理属性初值；
+- 质量、密度、静/动摩擦系数、恢复系数、碰撞体类型、刚体开关、刚度、线阻尼、角阻尼等物理属性初值；
 - 去重/别名决策；
 - 每个阶段的 JSON、JSONL、向量文件和最终 Excel。
 
@@ -59,7 +59,7 @@ flowchart TD
 | 01 | `01_make_target_regions_grounded_sam2_all_v1.py` | 单物体整图模式 + SAM2 前景 mask | `target_region/` |
 | 01b | `01b_compute_geometry_v1.py` | 用 Trimesh 计算包围盒尺寸和体积 | `geometry/geometry_v1.json` |
 | 02a | `02a_run_vlm_semantic_regions_batch_v1.py` | Qwen3-VL 识别对象并选择属性候选 | `vlm_outputs/` |
-| 02b | `02b_score_selected_attributes_batch_v1.py` | 属性独立打分、预测 7 个物理属性 | `attribute_confidence/` |
+| 02b | `02b_score_selected_attributes_batch_v1.py` | 属性独立打分、预测 10 个物理/动力学属性 | `attribute_confidence/` |
 | 02c | `02c_score_object_candidates_batch_v1.py` | 向量召回 + VLM 四维评分对象候选 | `object_candidate_confidence/` |
 | 03 | `03_review_gate_regions_batch_v1.py` | 合并属性、应用置信度门控、审核 | `review_gate/` |
 | 04 | `04_embedding_text_regions_batch_v1.py` | 生成 4096 维文本向量 | `embedding/` |
@@ -124,7 +124,7 @@ flowchart TD
     └── aux/
 ```
 
-代码共 24 个 Python 文件、约 1.37 万行（含辅助脚本），核心流水线由 00–15 号模块组成。
+核心流水线由 00–15 号模块组成：主流程 24 个 Python 文件、约 1.37 万行；`scripts/aux/` 另有 4 个批次辅助脚本。
 
 ## 4. 环境与依赖
 
